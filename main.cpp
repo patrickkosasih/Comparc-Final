@@ -24,44 +24,60 @@ struct Options {
     bool verbose = false;
 };
 
-struct Config {
-    std::uint64_t address_bits = 32;
-    std::uint64_t block_size = 4;
-    std::uint64_t sets = 4;
-    std::uint64_t associativity = 2;
+class FifoSet {
+public:
+    explicit FifoSet(std::uint64_t associativity) : capacity(associativity) {}
+
+    bool access(std::uint64_t tag);
+
+private:
+    const std::uint64_t capacity;
+    std::vector<std::uint64_t> tags;
+    std::size_t oldest_way = 0;
 };
 
-struct Stats {
+class Cache {
+public:
+    explicit Cache(const std::string& config_file) {
+        if (!config_file.empty()) {
+            read_config(config_file);
+        }
+    }
+
+    void simulate(std::istream& input, const std::string& source, bool verbose);
+    void print_summary() const;
+
+private:
+    void read_config(const std::string& path);
+    std::uint64_t address_space() const {
+        return std::uint64_t{1} << address_bits;
+    }
+
+    int address_bits = 32;
+    std::uint64_t block_size = 4;
+    std::uint64_t set_count = 4;
+    std::uint64_t associativity = 2;
+
+    std::unordered_map<std::uint64_t, FifoSet> sets;
     std::uint64_t hits = 0;
     std::uint64_t misses = 0;
 };
 
-class FifoSet {
-public:
-    bool access(std::uint64_t tag, std::uint64_t associativity) {
-        /**
-         * Make a memory access to the set. Returns true on a cache hit, false on a cache miss.
-         */
-        
-        if (std::find(tags.begin(), tags.end(), tag) != tags.end()) {
-            // Cache hit
-            return true;
-        }
 
-        if (tags.size() < associativity) {
-            tags.push_back(tag);
-        } else {
-            // Once the set fills, cycle through ways in insertion order.
-            tags[oldest] = tag;
-            oldest = (oldest + 1) % tags.size();
-        }
-        return false;
+bool FifoSet::access(std::uint64_t tag) {
+    if (std::find(tags.begin(), tags.end(), tag) != tags.end()) {
+        return true;
     }
 
-private:
-    std::vector<std::uint64_t> tags;
-    std::size_t oldest = 0;
-};
+    if (tags.size() < capacity) {
+        tags.push_back(tag);
+    } else {
+        // Once the set fills, cycle through ways in insertion order.
+        tags[oldest_way] = tag;
+        oldest_way = (oldest_way + 1) % tags.size();
+    }
+    return false;
+}
 
 constexpr std::string_view whitespace = " \t\r\n\f\v";
 
@@ -135,23 +151,23 @@ bool is_power_of_two(std::uint64_t value) {
     return value != 0 && (value & (value - 1)) == 0;
 }
 
-Config read_config(const std::string& path) {
+void Cache::read_config(const std::string& path) {
     std::ifstream input(path);
     if (!input) {
         throw std::runtime_error("cannot open configuration file '" + path + "'");
     }
 
-    Config config;
+    std::uint64_t parsed_address_bits = 0;
     struct Field {
         std::string_view name;
         std::uint64_t& value;
         bool seen = false;
     };
     std::array<Field, 4> fields{{
-        {"Address_bits", config.address_bits},
-        {"Block_size", config.block_size},
-        {"Cache_sets", config.sets},
-        {"Associativity", config.associativity},
+        {"Address_bits", parsed_address_bits},
+        {"Block_size", block_size},
+        {"Cache_sets", set_count},
+        {"Associativity", associativity},
     }};
 
     std::string line;
@@ -199,28 +215,24 @@ Config read_config(const std::string& path) {
         }
     }
 
-    if (config.address_bits == 0 || config.address_bits > 32) {
+    if (parsed_address_bits == 0 || parsed_address_bits > 32) {
         throw std::runtime_error(path + ": Address_bits must be between 1 and 32");
     }
-    if (!is_power_of_two(config.block_size) || !is_power_of_two(config.sets)) {
+    address_bits = static_cast<int>(parsed_address_bits);
+    if (!is_power_of_two(block_size) || !is_power_of_two(set_count)) {
         throw std::runtime_error(path + ": Block_size and Cache_sets must be positive powers of two");
     }
-    const auto address_space = std::uint64_t{1} << config.address_bits;
-    if (config.block_size > address_space / config.sets) {
+    if (block_size > address_space() / set_count) {
         throw std::runtime_error(path + ": block offset and set index exceed Address_bits");
     }
-    const auto bytes_per_way = config.block_size * config.sets;
-    if (config.associativity == 0 ||
-        config.associativity > std::numeric_limits<std::uint64_t>::max() / bytes_per_way) {
+    const auto bytes_per_way = block_size * set_count;
+    if (associativity == 0 || associativity > std::numeric_limits<std::uint64_t>::max() / bytes_per_way) {
         throw std::runtime_error(path + ": Associativity must be positive and cache size must fit in 64 bits");
     }
-    return config;
 }
 
-Stats simulate(std::istream& input, const std::string& source, const Config& config, bool verbose) {
-    std::unordered_map<std::uint64_t, FifoSet> sets;
-    const auto address_space = std::uint64_t{1} << config.address_bits;
-    Stats stats;
+void Cache::simulate(std::istream& input, const std::string& source, bool verbose) {
+    const auto address_limit = address_space();
     std::string line;
     std::size_t line_number = 0;
     while (std::getline(input, line)) {
@@ -244,25 +256,25 @@ Stats simulate(std::istream& input, const std::string& source, const Config& con
         if (result.ec != std::errc{} || result.ptr != end) {
             throw std::runtime_error(source + ':' + std::to_string(line_number) + ": invalid hexadecimal address");
         }
-        if (address >= address_space) {
+        if (address >= address_limit) {
             throw std::runtime_error(source + ':' + std::to_string(line_number) + ": address exceeds configured Address_bits");
         }
 
         // With power-of-two sizes, division removes low bits and modulo selects them.
-        const auto block = address / config.block_size;
-        const auto set = block % config.sets;
-        const auto tag = block / config.sets;
-        auto& cache_set = sets[set];
+        const auto block = address / block_size;
+        const auto set_index = block % set_count;
+        const auto tag = block / set_count;
+        auto& cache_set = sets.try_emplace(set_index, associativity).first->second;
         const int accesses = op == 'M' ? 2 : 1;
         for (int i = 0; i < accesses; ++i) {
-            const bool hit = cache_set.access(tag, config.associativity);
+            const bool hit = cache_set.access(tag);
             if (hit) {
-                ++stats.hits;
+                ++hits;
             } else {
-                ++stats.misses;
+                ++misses;
             }
             if (verbose) {
-                std::cout << "Address: " << address_text << "  Set: " << set << "  Tag: 0x"
+                std::cout << "Address: " << address_text << "  Set: " << set_index << "  Tag: 0x"
                           << std::hex << tag << std::dec << "  " << (hit ? "Hit" : "Miss") << '\n';
             }
         }
@@ -270,39 +282,41 @@ Stats simulate(std::istream& input, const std::string& source, const Config& con
     if (input.bad() || !input.eof()) {
         throw std::runtime_error("cannot read " + source);
     }
-    return stats;
+    if (verbose && (hits != 0 || misses != 0)) {
+        std::cout << '\n';
+    }
 }
 
-void print_summary(const Config& config, const std::string& policy, const Stats& stats) {
-    const auto total = stats.hits + stats.misses;
-    const auto cache_size = config.block_size * config.sets * config.associativity;
-    const double hit_rate = total ? 100.0 * static_cast<double>(stats.hits) / static_cast<double>(total) : 0.0;
-    const double miss_rate = total ? 100.0 * static_cast<double>(stats.misses) / static_cast<double>(total) : 0.0;
+void Cache::print_summary() const {
+    const auto total = hits + misses;
+    const auto cache_size = block_size * set_count * associativity;
+    const auto total_as_double = static_cast<double>(total);
+    const double hit_rate = total == 0 ? 0.0 : 100.0 * static_cast<double>(hits) / total_as_double;
+    const double miss_rate = total == 0 ? 0.0 : 100.0 * static_cast<double>(misses) / total_as_double;
 
     std::cout << "Configuration\n"
               << "-------------\n"
-              << "Address bits   : " << config.address_bits << '\n'
-              << "Block size     : " << config.block_size << " bytes\n"
-              << "Sets           : " << config.sets << '\n'
-              << "Associativity  : " << config.associativity << '\n'
+              << "Address bits   : " << address_bits << '\n'
+              << "Block size     : " << block_size << " bytes\n"
+              << "Sets           : " << set_count << '\n'
+              << "Associativity  : " << associativity << '\n'
               << "Cache size     : " << cache_size << " B\n"
-              << "Policy         : " << policy << "\n\n"
+              << "Policy         : FIFO\n\n"
               << "Result Stats\n"
               << "------------\n"
               << "Total accesses : " << total << '\n'
-              << "Hits           : " << stats.hits << '\n'
-              << "Misses         : " << stats.misses << '\n'
+              << "Hits           : " << hits << '\n'
+              << "Misses         : " << misses << '\n'
               << std::fixed << std::setprecision(2)
               << "Hit rate       : " << hit_rate << "%\n"
               << "Miss rate      : " << miss_rate << "%\n"
-              << "Cost           : " << stats.misses << '\n';
+              << "Cost           : " << misses << '\n';
 }
 
 }  // namespace
 
 int main(int argc, char* argv[]) {
     try {
-        // Parse command-line options.
         Options options;
         if (!parse_options(argc, argv, options)) {
             return EXIT_FAILURE;
@@ -316,24 +330,21 @@ int main(int argc, char* argv[]) {
             return EXIT_SUCCESS;
         }
 
-        const auto config = options.config_file.empty() ? Config{} : read_config(options.config_file);
-        std::ifstream trace;
-        std::istream* input = &std::cin;
-        std::string source = "standard input";
-        if (options.trace_file != "-") {
-            trace.open(options.trace_file);
+        Cache cache(options.config_file);
+
+        if (options.trace_file == "-") {
+            // Read from standard input
+            cache.simulate(std::cin, "standard input", options.verbose);
+        } else {
+            // Read trace file
+            std::ifstream trace(options.trace_file);
             if (!trace) {
                 throw std::runtime_error("cannot open trace file '" + options.trace_file + "'");
             }
-            input = &trace;
-            source = options.trace_file;
+            cache.simulate(trace, options.trace_file, options.verbose);
         }
 
-        const auto stats = simulate(*input, source, config, options.verbose);
-        if (options.verbose && (stats.hits != 0 || stats.misses != 0)) {
-            std::cout << '\n';
-        }
-        print_summary(config, options.policy, stats);
+        cache.print_summary();
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';
