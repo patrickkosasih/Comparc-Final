@@ -8,40 +8,87 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 namespace {
 
+enum class Policy { Fifo, Lru, Nru };
+
+Policy parse_policy(std::string_view name) {
+    if (name == "FIFO") {
+        return Policy::Fifo;
+    }
+    if (name == "LRU") {
+        return Policy::Lru;
+    }
+    if (name == "NRU") {
+        return Policy::Nru;
+    }
+    throw std::runtime_error("unknown policy '" + std::string(name) + "' (use FIFO, LRU, or NRU)");
+}
+
+std::string_view policy_name(Policy policy) {
+    switch (policy) {
+    case Policy::Fifo: return "FIFO";
+    case Policy::Lru: return "LRU";
+    case Policy::Nru: return "NRU";
+    }
+    throw std::logic_error("invalid cache policy");
+}
+
 struct Options {
     std::string config_file;
     std::string trace_file = "-";
-    std::string policy = "FIFO";
+    Policy policy = Policy::Fifo;
     bool help = false;
     bool verbose = false;
 };
 
-class FifoSet {
-public:
-    explicit FifoSet(std::uint64_t associativity) : capacity(associativity) {}
 
-    bool access(std::uint64_t tag);
+class CacheSet {
+public:
+    CacheSet(std::size_t associativity, Policy policy)
+        : blocks(associativity), policy(policy) {}
+
+    bool access(std::uint32_t tag);
+
+    static std::size_t max_ways() {
+        return std::vector<Block>{}.max_size();
+    }
 
 private:
-    const std::uint64_t capacity;
-    std::vector<std::uint64_t> tags;
+    struct Block {
+        std::uint32_t tag = 0;
+        bool valid = false;
+
+        std::size_t lru_recency = 0;  // LRU rank: zero is the most recently used.
+        bool nru_referenced = false;  // NRU reference bit.
+    };
+
+    Block& choose_victim();
+    void record_access(Block& block);
+
+    std::vector<Block> blocks;
+    const Policy policy;
     std::size_t oldest_way = 0;
 };
 
+
 class Cache {
 public:
-    explicit Cache(const std::string& config_file) {
+    Cache(const std::string& config_file, Policy selected_policy)
+        : policy(selected_policy) {
         if (!config_file.empty()) {
             read_config(config_file);
         }
+        if (set_count > sets.max_size()) {
+            throw std::length_error("Cache_sets exceeds the supported number of sets");
+        }
+        sets.resize(static_cast<std::size_t>(set_count));
     }
 
     void simulate(std::istream& input, const std::string& source, bool verbose);
@@ -49,6 +96,7 @@ public:
 
 private:
     void read_config(const std::string& path);
+    CacheSet& get_set(std::uint64_t set_index);
     std::uint64_t address_space() const {
         return std::uint64_t{1} << address_bits;
     }
@@ -57,27 +105,76 @@ private:
     std::uint64_t block_size = 4;
     std::uint64_t set_count = 4;
     std::uint64_t associativity = 2;
+    const Policy policy;
 
-    std::unordered_map<std::uint64_t, FifoSet> sets;
+    std::vector<std::unique_ptr<CacheSet>> sets;
     std::uint64_t hits = 0;
     std::uint64_t misses = 0;
 };
 
 
-bool FifoSet::access(std::uint64_t tag) {
-    if (std::find(tags.begin(), tags.end(), tag) != tags.end()) {
+bool CacheSet::access(std::uint32_t tag) {
+    const auto match = std::find_if(blocks.begin(), blocks.end(), [tag](const Block& block) {
+        return block.valid && block.tag == tag;
+    });
+    if (match != blocks.end()) {
+        record_access(*match);
         return true;
     }
 
-    if (tags.size() < capacity) {
-        tags.push_back(tag);
-    } else {
-        // Once the set fills, cycle through ways in insertion order.
-        tags[oldest_way] = tag;
-        oldest_way = (oldest_way + 1) % tags.size();
-    }
+    const auto empty = std::find_if(blocks.begin(), blocks.end(), [](const Block& block) {
+        return !block.valid;
+    });
+    auto& block = empty == blocks.end() ? choose_victim() : *empty;
+    block.tag = tag;
+    record_access(block);
     return false;
 }
+
+
+CacheSet::Block& CacheSet::choose_victim() {
+    switch (policy) {
+    case Policy::Fifo:
+        auto& victim = blocks[oldest_way];
+        oldest_way = (oldest_way + 1) % blocks.size();
+        return victim;
+    
+    case Policy::Lru:
+        return *std::max_element(blocks.begin(), blocks.end(), [](const Block& lhs, const Block& rhs) {
+            return lhs.lru_recency < rhs.lru_recency;
+        });
+        
+    case Policy::Nru:
+        for (auto& block : blocks) {
+            if (!block.nru_referenced) {
+                return block;
+            }
+        }
+        // Every way was referenced. Clear the bits and pick the lowest way.
+        for (auto& block : blocks) {
+            block.nru_referenced = false;
+        }
+        return blocks.front();
+    }
+    throw std::logic_error("invalid cache policy");
+}
+
+
+void CacheSet::record_access(Block& block) {
+    if (policy == Policy::Lru) {
+        // A fill ages every resident block. A hit ages only the newer blocks.
+        for (auto& other : blocks) {
+            if (other.valid && (!block.valid || other.lru_recency < block.lru_recency)) {
+                ++other.lru_recency;
+            }
+        }
+        block.lru_recency = 0;
+    } else if (policy == Policy::Nru) {
+        block.nru_referenced = true;
+    }
+    block.valid = true;
+}
+
 
 constexpr std::string_view whitespace = " \t\r\n\f\v";
 
@@ -108,10 +205,7 @@ bool parse_options(int argc, char* argv[], Options& options) {
             }
             break;
         case 'p':
-            options.policy = optarg;
-            if (options.policy != "FIFO" && options.policy != "LRU" && options.policy != "NRU") {
-                throw std::runtime_error("unknown policy '" + options.policy + "' (use FIFO, LRU, or NRU)");
-            }
+            options.policy = parse_policy(optarg);
             break;
         case 'h':
             options.help = true;
@@ -142,7 +236,6 @@ void print_help(const char* program) {
               << "  -c, --config FILE    Read a cache configuration (default: 32-bit addresses,\n"
               << "                       4-byte blocks, 4 sets, 2 ways)\n"
               << "  -p, --policy POLICY  Select FIFO (default), LRU, or NRU\n"
-              << "                       LRU and NRU are not yet implemented\n"
               << "      --verbose        Print each access before the summary\n"
               << "      --help           Show this help\n";
 }
@@ -229,6 +322,17 @@ void Cache::read_config(const std::string& path) {
     if (associativity == 0 || associativity > std::numeric_limits<std::uint64_t>::max() / bytes_per_way) {
         throw std::runtime_error(path + ": Associativity must be positive and cache size must fit in 64 bits");
     }
+    if (associativity > CacheSet::max_ways()) {
+        throw std::runtime_error(path + ": Associativity exceeds the supported number of ways per set");
+    }
+}
+
+CacheSet& Cache::get_set(std::uint64_t set_index) {
+    auto& set = sets[static_cast<std::size_t>(set_index)];
+    if (!set) {
+        set = std::make_unique<CacheSet>(static_cast<std::size_t>(associativity), policy);
+    }
+    return *set;
 }
 
 void Cache::simulate(std::istream& input, const std::string& source, bool verbose) {
@@ -263,8 +367,8 @@ void Cache::simulate(std::istream& input, const std::string& source, bool verbos
         // With power-of-two sizes, division removes low bits and modulo selects them.
         const auto block = address / block_size;
         const auto set_index = block % set_count;
-        const auto tag = block / set_count;
-        auto& cache_set = sets.try_emplace(set_index, associativity).first->second;
+        const auto tag = static_cast<std::uint32_t>(block / set_count);
+        auto& cache_set = get_set(set_index);
         const int accesses = op == 'M' ? 2 : 1;
         for (int i = 0; i < accesses; ++i) {
             const bool hit = cache_set.access(tag);
@@ -301,7 +405,7 @@ void Cache::print_summary() const {
               << "Sets           : " << set_count << '\n'
               << "Associativity  : " << associativity << '\n'
               << "Cache size     : " << cache_size << " B\n"
-              << "Policy         : FIFO\n\n"
+              << "Policy         : " << policy_name(policy) << "\n\n"
               << "Result Stats\n"
               << "------------\n"
               << "Total accesses : " << total << '\n'
@@ -311,6 +415,20 @@ void Cache::print_summary() const {
               << "Hit rate       : " << hit_rate << "%\n"
               << "Miss rate      : " << miss_rate << "%\n"
               << "Cost           : " << misses << '\n';
+}
+
+void run_simulation(const Options& options) {
+    Cache cache(options.config_file, options.policy);
+    if (options.trace_file == "-") {
+        cache.simulate(std::cin, "standard input", options.verbose);
+    } else {
+        std::ifstream trace(options.trace_file);
+        if (!trace) {
+            throw std::runtime_error("cannot open trace file '" + options.trace_file + "'");
+        }
+        cache.simulate(trace, options.trace_file, options.verbose);
+    }
+    cache.print_summary();
 }
 
 }  // namespace
@@ -325,26 +443,7 @@ int main(int argc, char* argv[]) {
             print_help(argv[0]);
             return EXIT_SUCCESS;
         }
-        if (options.policy != "FIFO") {
-            std::cout << options.policy << " is not yet implemented\n";
-            return EXIT_SUCCESS;
-        }
-
-        Cache cache(options.config_file);
-
-        if (options.trace_file == "-") {
-            // Read from standard input
-            cache.simulate(std::cin, "standard input", options.verbose);
-        } else {
-            // Read trace file
-            std::ifstream trace(options.trace_file);
-            if (!trace) {
-                throw std::runtime_error("cannot open trace file '" + options.trace_file + "'");
-            }
-            cache.simulate(trace, options.trace_file, options.verbose);
-        }
-
-        cache.print_summary();
+        run_simulation(options);
         return EXIT_SUCCESS;
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';
