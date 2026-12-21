@@ -65,16 +65,16 @@ private:
         std::uint32_t tag = 0;
         bool valid = false;
 
-        std::size_t lru_recency = 0;  // LRU rank: zero is the most recently used.
+        std::size_t lru_age = 0;  // LRU rank: zero is the most recently used.
         bool nru_referenced = false;  // NRU reference bit.
     };
 
     Block& choose_victim();
-    void record_access(Block& block);
+    void access_block(Block& block);
 
     std::vector<Block> blocks;
     const Policy policy;
-    std::size_t oldest_way = 0;
+    std::size_t fifo_oldest = 0;
 };
 
 
@@ -97,6 +97,7 @@ public:
 private:
     void read_config(const std::string& path);
     CacheSet& get_set(std::uint64_t set_index);
+    void access(std::uint32_t address, char op, std::string_view address_text, bool verbose);
     std::uint64_t address_space() const {
         return std::uint64_t{1} << address_bits;
     }
@@ -114,43 +115,54 @@ private:
 
 
 bool CacheSet::access(std::uint32_t tag) {
+    /**
+     * Access the cache. True: cache hit, False: cache miss. 
+     */
+
+    // Search valid block with the same tag. If found, then it's a cache hit.
     const auto match = std::find_if(blocks.begin(), blocks.end(), [tag](const Block& block) {
         return block.valid && block.tag == tag;
     });
     if (match != blocks.end()) {
-        record_access(*match);
+        // Cache hit
+        access_block(*match);
         return true;
     }
 
+    // Cache miss: Search for empty (invalid) block. If none found, evict an existing valid block.
     const auto empty = std::find_if(blocks.begin(), blocks.end(), [](const Block& block) {
         return !block.valid;
     });
     auto& block = empty == blocks.end() ? choose_victim() : *empty;
     block.tag = tag;
-    record_access(block);
+    access_block(block);
     return false;
 }
 
 
 CacheSet::Block& CacheSet::choose_victim() {
+    /**
+     * Choose the victim of the block eviction. Returns the reference of the victim block.
+     */
     switch (policy) {
-    case Policy::Fifo:
-        auto& victim = blocks[oldest_way];
-        oldest_way = (oldest_way + 1) % blocks.size();
+    case Policy::Fifo: {
+        auto& victim = blocks[fifo_oldest];
+        fifo_oldest = (fifo_oldest + 1) % blocks.size();
         return victim;
+    }
     
     case Policy::Lru:
         return *std::max_element(blocks.begin(), blocks.end(), [](const Block& lhs, const Block& rhs) {
-            return lhs.lru_recency < rhs.lru_recency;
+            return lhs.lru_age < rhs.lru_age;
         });
-        
+
     case Policy::Nru:
         for (auto& block : blocks) {
             if (!block.nru_referenced) {
                 return block;
             }
         }
-        // Every way was referenced. Clear the bits and pick the lowest way.
+        // If all reference bits are set, clear all bits and pick the first block.
         for (auto& block : blocks) {
             block.nru_referenced = false;
         }
@@ -160,16 +172,18 @@ CacheSet::Block& CacheSet::choose_victim() {
 }
 
 
-void CacheSet::record_access(Block& block) {
+void CacheSet::access_block(Block& block) {
     if (policy == Policy::Lru) {
-        // A fill ages every resident block. A hit ages only the newer blocks.
+        // LRU: Increment all block ages by 1, set the accessed block age to 0.
         for (auto& other : blocks) {
-            if (other.valid && (!block.valid || other.lru_recency < block.lru_recency)) {
-                ++other.lru_recency;
+            if (other.valid && (!block.valid || other.lru_age < block.lru_age)) {
+                ++other.lru_age;
             }
         }
-        block.lru_recency = 0;
+        block.lru_age = 0;
+
     } else if (policy == Policy::Nru) {
+        // NRU: Set referenced bit to 1.
         block.nru_referenced = true;
     }
     block.valid = true;
@@ -335,6 +349,27 @@ CacheSet& Cache::get_set(std::uint64_t set_index) {
     return *set;
 }
 
+void Cache::access(std::uint32_t address, char op, std::string_view address_text, bool verbose) {
+    // With power-of-two sizes, division removes low bits and modulo selects them.
+    const auto block = address / block_size;
+    const auto set_index = block % set_count;
+    const auto tag = static_cast<std::uint32_t>(block / set_count);
+    auto& cache_set = get_set(set_index);
+    const int accesses = op == 'M' ? 2 : 1;
+    for (int i = 0; i < accesses; ++i) {
+        const bool hit = cache_set.access(tag);
+        if (hit) {
+            ++hits;
+        } else {
+            ++misses;
+        }
+        if (verbose) {
+            std::cout << "Address: " << address_text << "  Set: " << set_index << "  Tag: 0x"
+                      << std::hex << tag << std::dec << "  " << (hit ? "Hit" : "Miss") << '\n';
+        }
+    }
+}
+
 void Cache::simulate(std::istream& input, const std::string& source, bool verbose) {
     const auto address_limit = address_space();
     std::string line;
@@ -364,24 +399,7 @@ void Cache::simulate(std::istream& input, const std::string& source, bool verbos
             throw std::runtime_error(source + ':' + std::to_string(line_number) + ": address exceeds configured Address_bits");
         }
 
-        // With power-of-two sizes, division removes low bits and modulo selects them.
-        const auto block = address / block_size;
-        const auto set_index = block % set_count;
-        const auto tag = static_cast<std::uint32_t>(block / set_count);
-        auto& cache_set = get_set(set_index);
-        const int accesses = op == 'M' ? 2 : 1;
-        for (int i = 0; i < accesses; ++i) {
-            const bool hit = cache_set.access(tag);
-            if (hit) {
-                ++hits;
-            } else {
-                ++misses;
-            }
-            if (verbose) {
-                std::cout << "Address: " << address_text << "  Set: " << set_index << "  Tag: 0x"
-                          << std::hex << tag << std::dec << "  " << (hit ? "Hit" : "Miss") << '\n';
-            }
-        }
+        access(address, op, address_text, verbose);
     }
     if (input.bad() || !input.eof()) {
         throw std::runtime_error("cannot read " + source);
@@ -445,6 +463,7 @@ int main(int argc, char* argv[]) {
         }
         run_simulation(options);
         return EXIT_SUCCESS;
+
     } catch (const std::exception& error) {
         std::cerr << "Error: " << error.what() << '\n';
         return EXIT_FAILURE;
