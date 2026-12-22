@@ -7,7 +7,7 @@ PYTHON ?= python3
 all: main
 
 main: main.cpp Makefile
-	$(CXX) $(CPPFLAGS) -std=c++17 $(CXXFLAGS) $< $(LDFLAGS) $(LDLIBS) -o $@
+	$(CXX) $(CPPFLAGS) -std=c++11 $(CXXFLAGS) $< $(LDFLAGS) $(LDLIBS) -o $@
 
 benchmark: main
 	$(PYTHON) benchmark.py

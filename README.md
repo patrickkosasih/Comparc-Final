@@ -2,12 +2,12 @@
 
 ## Compile and run
 
-Compile with `make` or directly with g++ (C++17).
+Compile with `make` or directly with g++ (C++11).
 
 ```sh
 make
 # Or
-g++ -std=c++17 -O2 main.cpp -o main
+g++ -std=c++11 -O2 main.cpp -o main
 ```
 
 Run the simulator with a trace file, optionally specifying a cache configuration and replacement policy.

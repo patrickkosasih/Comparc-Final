@@ -1,6 +1,6 @@
 #include <algorithm>
 #include <array>
-#include <charconv>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -11,14 +11,13 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <vector>
 
 namespace {
 
 enum class Policy { Fifo, Lru, Nru };
 
-Policy parse_policy(std::string_view name) {
+Policy parse_policy(const std::string& name) {
     if (name == "FIFO") {
         return Policy::Fifo;
     }
@@ -28,10 +27,10 @@ Policy parse_policy(std::string_view name) {
     if (name == "NRU") {
         return Policy::Nru;
     }
-    throw std::runtime_error("unknown policy '" + std::string(name) + "' (use FIFO, LRU, or NRU)");
+    throw std::runtime_error("unknown policy '" + name + "' (use FIFO, LRU, or NRU)");
 }
 
-std::string_view policy_name(Policy policy) {
+const char* policy_name(Policy policy) {
     switch (policy) {
     case Policy::Fifo: return "FIFO";
     case Policy::Lru: return "LRU";
@@ -97,7 +96,7 @@ public:
 private:
     void read_config(const std::string& path);
     CacheSet& get_set(std::uint64_t set_index);
-    void access(std::uint32_t address, char op, std::string_view address_text, bool verbose);
+    void access(std::uint32_t address, char op, const std::string& address_text, bool verbose);
     std::uint64_t address_space() const {
         return std::uint64_t{1} << address_bits;
     }
@@ -190,11 +189,11 @@ void CacheSet::access_block(Block& block) {
 }
 
 
-constexpr std::string_view whitespace = " \t\r\n\f\v";
+constexpr char whitespace[] = " \t\r\n\f\v";
 
-std::string_view trim(std::string_view value) {
+std::string trim(const std::string& value) {
     const auto start = value.find_first_not_of(whitespace);
-    if (start == std::string_view::npos) {
+    if (start == std::string::npos) {
         return {};
     }
     return value.substr(start, value.find_last_not_of(whitespace) - start + 1);
@@ -266,15 +265,15 @@ void Cache::read_config(const std::string& path) {
 
     std::uint64_t parsed_address_bits = 0;
     struct Field {
-        std::string_view name;
+        const char* name;
         std::uint64_t& value;
-        bool seen = false;
+        bool seen;
     };
     std::array<Field, 4> fields{{
-        {"Address_bits", parsed_address_bits},
-        {"Block_size", block_size},
-        {"Cache_sets", set_count},
-        {"Associativity", associativity},
+        {"Address_bits", parsed_address_bits, false},
+        {"Block_size", block_size, false},
+        {"Cache_sets", set_count, false},
+        {"Associativity", associativity, false},
     }};
 
     std::string line;
@@ -288,7 +287,7 @@ void Cache::read_config(const std::string& path) {
 
         const auto location = path + ':' + std::to_string(line_number) + ": ";
         const auto colon = entry.find(':');
-        if (colon == std::string_view::npos) {
+        if (colon == std::string::npos) {
             throw std::runtime_error(location + "expected a key: value pair");
         }
         const auto key = trim(entry.substr(0, colon));
@@ -303,14 +302,13 @@ void Cache::read_config(const std::string& path) {
         }
 
         const auto value = trim(entry.substr(colon + 1));
-        if (value.empty()) {
-            throw std::runtime_error(location + "expected a decimal integer for " + std::string(key));
+        errno = 0;
+        const auto number = std::strtoull(value.c_str(), nullptr, 10);
+        if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos ||
+            errno == ERANGE || number > std::numeric_limits<std::uint64_t>::max()) {
+            throw std::runtime_error(location + "expected a decimal integer for " + key);
         }
-        const auto end = value.data() + value.size();
-        const auto result = std::from_chars(value.data(), end, field->value);
-        if (result.ec != std::errc{} || result.ptr != end) {
-            throw std::runtime_error(location + "expected a decimal integer for " + std::string(key));
-        }
+        field->value = static_cast<std::uint64_t>(number);
         field->seen = true;
     }
     if (input.bad() || !input.eof()) {
@@ -344,12 +342,12 @@ void Cache::read_config(const std::string& path) {
 CacheSet& Cache::get_set(std::uint64_t set_index) {
     auto& set = sets[static_cast<std::size_t>(set_index)];
     if (!set) {
-        set = std::make_unique<CacheSet>(static_cast<std::size_t>(associativity), policy);
+        set.reset(new CacheSet(static_cast<std::size_t>(associativity), policy));
     }
     return *set;
 }
 
-void Cache::access(std::uint32_t address, char op, std::string_view address_text, bool verbose) {
+void Cache::access(std::uint32_t address, char op, const std::string& address_text, bool verbose) {
     // With power-of-two sizes, division removes low bits and modulo selects them.
     const auto block = address / block_size;
     const auto set_index = block % set_count;
@@ -389,12 +387,10 @@ void Cache::simulate(std::istream& input, const std::string& source, bool verbos
         if (address_text.size() != 10 || address_text.substr(0, 2) != "0x") {
             throw std::runtime_error(source + ':' + std::to_string(line_number) + ": expected an address in 0x00000000 format");
         }
-        std::uint32_t address = 0;
-        const auto end = address_text.data() + address_text.size();
-        const auto result = std::from_chars(address_text.data() + 2, end, address, 16);
-        if (result.ec != std::errc{} || result.ptr != end) {
+        if (address_text.find_first_not_of("0123456789abcdefABCDEF", 2) != std::string::npos) {
             throw std::runtime_error(source + ':' + std::to_string(line_number) + ": invalid hexadecimal address");
         }
+        const auto address = static_cast<std::uint32_t>(std::strtoul(address_text.c_str(), nullptr, 16));
         if (address >= address_limit) {
             throw std::runtime_error(source + ':' + std::to_string(line_number) + ": address exceeds configured Address_bits");
         }
