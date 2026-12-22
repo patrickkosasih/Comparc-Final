@@ -24,7 +24,7 @@ The default configuration uses 32-bit addresses, 4-byte blocks, 4 sets, and 2-wa
 
 `benchmark.py` checks all nine sanity test combinations, then evaluates FIFO, LRU, and NRU across the ten official benchmarks and four cache configurations. It displays progress and writes all 129 results to `benchmark_results.csv`.
 
-With Python 3 and the `cache_benchmarks_student` directory in the project root, run either command below. The second assumes the simulator has already been compiled.
+With Python 3.6 or later and the `cache_benchmarks_student` directory in the project root, run either command below. The second assumes the simulator has already been compiled.
 
 ```sh
 make benchmark

@@ -33,7 +33,8 @@ def read_sanity_results(path):
 def run_cache(config, trace, policy):
     trace_path = BENCHMARK_DIR / trace["path"]
     output = subprocess.check_output(
-        [PROGRAM, "--config", config, "--policy", policy, trace_path], text=True
+        [str(PROGRAM), "--config", str(config), "--policy", policy, str(trace_path)],
+        universal_newlines=True
     )
     summary = {}
     for line in output.splitlines():
