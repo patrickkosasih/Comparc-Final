@@ -1,19 +1,23 @@
 import csv
 import subprocess
+import sys
+from itertools import product
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
 PROGRAM = ROOT / "main"
 BENCHMARK_DIR = ROOT / "cache_benchmarks_student"
+CONFIG_DIR = BENCHMARK_DIR / "configs"
 OUTPUT = ROOT / "benchmark_results.csv"
 FORMAL_CONFIGS = (
-    BENCHMARK_DIR / "configs" / "formal_16KiB_4way.org",
-    BENCHMARK_DIR / "configs" / "formal_256KiB_8way.org",
-    BENCHMARK_DIR / "configs" / "formal_4KiB_4way.org",
-    BENCHMARK_DIR / "configs" / "formal_64KiB_8way.org",
+    CONFIG_DIR / "formal_16KiB_4way.org",
+    CONFIG_DIR / "formal_256KiB_8way.org",
+    CONFIG_DIR / "formal_4KiB_4way.org",
+    CONFIG_DIR / "formal_64KiB_8way.org",
 )
 POLICIES = ("FIFO", "LRU", "NRU")
+PROGRESS_WIDTH = 30
 
 
 def read_sanity_results(path):
@@ -65,44 +69,50 @@ def run_cache(config, trace, policy):
     }
 
 
+def show_progress(completed, total, status):
+    filled = PROGRESS_WIDTH * completed // total if total else PROGRESS_WIDTH
+    bar = "#" * filled + "-" * (PROGRESS_WIDTH - filled)
+    end = "\r" if sys.stdout.isatty() and completed < total else "\n"
+    print(f"[{bar}] {completed:2}/{total}  {status:<40}", end=end, flush=True)
+
+
 def main():
     with (BENCHMARK_DIR / "manifest.csv").open(newline="") as file:
         traces = list(csv.DictReader(file))
 
     sanity_traces = [trace for trace in traces if trace["group"] == "sanity"]
     formal_traces = [trace for trace in traces if trace["group"] == "formal"]
-    # if len(sanity_traces) != 3 or len(formal_traces) != 10:
-        # raise ValueError("Expected 3 sanity traces and 10 formal benchmarks")
 
-    # Sanity check
     results = []
-    sanity_config = BENCHMARK_DIR / "configs" / "sanity_cache.org"
+    sanity_config = CONFIG_DIR / "sanity_cache.org"
     expected = read_sanity_results(BENCHMARK_DIR / "sanity" / "expected_results.txt")
-    
-    for trace in sanity_traces:
-        for policy in POLICIES:
-            row = run_cache(sanity_config, trace, policy)
-            actual = (row["accesses"], row["hits"], row["misses"])
-            reference = expected[trace["id"], policy]
-            if actual != reference:
-                raise ValueError(f"Sanity check failed for {trace['id']}, {policy}: "
-                                 f"expected {reference}, got {actual}")
-            results.append(row)
+
+    # Sanity test
+    for trace, policy in product(sanity_traces, POLICIES):
+        row = run_cache(sanity_config, trace, policy)
+        actual = (row["accesses"], row["hits"], row["misses"])
+        reference = expected[trace["id"], policy]
+        if actual != reference:
+            raise ValueError(
+                f"Sanity check failed for {trace['id']}, {policy}: "
+                f"expected {reference}, got {actual}"
+            )
+        results.append(row)
     print(f"Sanity checks passed ({len(results)} runs)", flush=True)
 
- 
-    if not FORMAL_CONFIGS:
-        raise ValueError("No formal cache configurations found")
-    
+    # Benchmark
+    total_runs = len(formal_traces) * len(POLICIES)
     for config in FORMAL_CONFIGS:
-        for trace in formal_traces:
-            for policy in POLICIES:
-                results.append(run_cache(config, trace, policy))
-        print(f"{config.name}: completed {len(formal_traces) * len(POLICIES)} runs", flush=True)
+        print(config.name, flush=True)
+        for completed, (trace, policy) in enumerate(product(formal_traces, POLICIES)):
+            status = f"{Path(trace['path']).name} | {policy}"
+            show_progress(completed, total_runs, status)
+            results.append(run_cache(config, trace, policy))
+        show_progress(total_runs, total_runs, "Completed")
 
-    # Publish results only after all experiments and sanity checks succeed.
+    # Output results to a csv file.
     with OUTPUT.open("w", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=list(results[0]))
+        writer = csv.DictWriter(file, fieldnames=results[0].keys())
         writer.writeheader()
         writer.writerows(results)
     print(f"Saved {len(results)} results to {OUTPUT}")
